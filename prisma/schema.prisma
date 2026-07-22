@@ -1,0 +1,371 @@
+// =====================================================================
+//  Custom CRM — Prisma Schema
+//  Stack: PostgreSQL · Prisma ORM · Next.js 14 · NextAuth (Facebook)
+//
+//  Design notes:
+//  • Lead timeline is a RELATION (LeadActivity) with a flexible JSON
+//    `metadata` column — queryable/paginated like a table, flexible
+//    like JSON. Raw Meta field_data is kept on Lead.rawFields.
+//  • CapiEvent is a transactional OUTBOX: status changes write the
+//    lead update + activity + audit + CAPI event in ONE transaction,
+//    then a worker delivers to Meta with retries. No lost conversions
+//    if Meta's API is briefly down.
+//  • fbLeadgenId is UNIQUE → webhook ingestion is idempotent (Meta
+//    retries webhooks; upserting by leadgen_id prevents duplicates).
+//  • Page/CAPI access tokens are stored ENCRYPTED (AES-256-GCM via
+//    lib/crypto.ts), never in plaintext.
+// =====================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------
+//  Auth — standard NextAuth models + app-level role
+// ---------------------------------------------------------------------
+
+enum UserRole {
+  ADMIN
+  MANAGER
+  AGENT
+}
+
+model User {
+  id            String    @id @default(cuid())
+  name          String?
+  email         String?   @unique
+  emailVerified DateTime?
+  image         String?
+  role          UserRole  @default(AGENT)
+
+  accounts   Account[]
+  sessions   Session[]
+  fbAccounts ConnectedFacebookAccount[]
+  leads      Lead[]                     @relation("LeadOwner")
+  calls      Call[]
+  activities LeadActivity[]
+  aiDrafts   AiDraft[]
+  auditLogs  AuditLog[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@index([userId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@unique([identifier, token])
+}
+
+// ---------------------------------------------------------------------
+//  Facebook integration — one row per connected Page
+// ---------------------------------------------------------------------
+
+model ConnectedFacebookAccount {
+  id       String  @id @default(cuid())
+  userId   String
+  fbUserId String // app-scoped Facebook user id
+  fbName   String? // display name of the connected FB user
+
+  // Long-lived USER access token (~60 days) — AES-256-GCM encrypted at rest.
+  // Refreshed on every sign-in (see lib/auth.ts). Used to enumerate Pages
+  // and, if no per-Page token is stored, to fetch lead data.
+  longLivedTokenEnc String    @db.Text
+  grantedScopes     String[]  @default([]) // what the user actually granted
+  tokenExpiresAt    DateTime?
+
+  // Selected Page (optional until the user picks one in Settings).
+  pageId   String?
+  pageName String?
+  // Long-lived Page access token — encrypted; used to fetch full lead data
+  // and subscribe webhooks once a Page is connected.
+  pageAccessTokenEnc String? @db.Text
+
+  // Conversion API config (entered in Settings → Integrations).
+  // The CAPI token is generated in Meta Events Manager; storing it
+  // here avoids needing `ads_management` scope + heavier App Review.
+  pixelId            String?
+  capiAccessTokenEnc String? @db.Text
+
+  adAccountId       String?
+  webhookSubscribed Boolean @default(false)
+
+  user  User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  leads Lead[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, fbUserId])
+  @@index([pageId])
+}
+
+// ---------------------------------------------------------------------
+//  Leads + pipeline
+// ---------------------------------------------------------------------
+
+enum LeadStatus {
+  NEW
+  CONTACTED
+  QUALIFIED
+  PROPOSAL
+  WON
+  LOST
+}
+
+enum LeadSource {
+  FACEBOOK_LEAD_AD
+  WEBSITE
+  MANUAL
+  CSV_IMPORT
+  REFERRAL
+}
+
+model Lead {
+  id String @id @default(cuid())
+
+  // Identity (normalized in code; raw answers live in rawFields)
+  fullName String?
+  email    String?
+  phone    String? // stored as E.164 (+91…)
+
+  // Provenance / attribution
+  source      LeadSource @default(FACEBOOK_LEAD_AD)
+  fbLeadgenId String?    @unique // Meta leadgen_id — idempotency key
+  fbFormId    String?
+  fbPageId    String?
+  adId        String?
+  adName      String? // denormalized for display / AI context
+  adsetId     String?
+  campaignId  String?
+  campaignName String? // denormalized for display / AI context
+  rawFields   Json? // untouched field_data payload from Graph API
+
+  // Pipeline state
+  status   LeadStatus @default(NEW)
+  position Float      @default(0) // ordering within a Kanban column
+  ownerId  String?
+
+  // Deal economics (fed into CAPI Purchase value on WON)
+  dealValue Float?
+  currency  String? @default("INR")
+
+  notes String? @db.Text
+
+  // Denormalized append-only activity feed (jsonb); see lib/timeline.ts
+  timeline Json? @default("[]")
+
+  fbAccountId String?
+  owner       User?                     @relation("LeadOwner", fields: [ownerId], references: [id])
+  fbAccount   ConnectedFacebookAccount? @relation(fields: [fbAccountId], references: [id])
+
+  activities LeadActivity[]
+  calls      Call[]
+  aiDrafts   AiDraft[]
+  capiEvents CapiEvent[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status, position]) // Kanban column queries
+  @@index([ownerId])
+  @@index([email])
+  @@index([phone])
+  @@index([campaignId])
+}
+
+// ---------------------------------------------------------------------
+//  Timeline — relational events, JSON payload per event type
+// ---------------------------------------------------------------------
+
+enum ActivityType {
+  LEAD_CREATED
+  STATUS_CHANGED // metadata: { from, to }
+  NOTE // metadata: { text }
+  CALL_STARTED // metadata: { callSid, to }
+  CALL_ENDED // metadata: { callSid, durationSec, status }
+  AI_DRAFT_GENERATED // metadata: { draftId, channel }
+  EMAIL_SENT
+  WHATSAPP_SENT
+  CAPI_EVENT_SENT // metadata: { eventName, eventId }
+}
+
+model LeadActivity {
+  id       String       @id @default(cuid())
+  leadId   String
+  actorId  String? // null = system (webhook / worker)
+  type     ActivityType
+  metadata Json?
+
+  lead  Lead  @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  actor User? @relation(fields: [actorId], references: [id])
+
+  createdAt DateTime @default(now())
+
+  @@index([leadId, createdAt])
+}
+
+// ---------------------------------------------------------------------
+//  Calls — Twilio Voice
+// ---------------------------------------------------------------------
+
+enum CallDirection {
+  OUTBOUND
+  INBOUND
+}
+
+enum CallStatus {
+  INITIATED
+  RINGING
+  IN_PROGRESS
+  COMPLETED
+  BUSY
+  NO_ANSWER
+  FAILED
+  CANCELED
+}
+
+model Call {
+  id            String        @id @default(cuid())
+  leadId        String
+  userId        String
+  twilioCallSid String?       @unique // parent (client) leg SID
+  direction     CallDirection @default(OUTBOUND)
+  status        CallStatus    @default(INITIATED)
+  fromNumber    String?
+  toNumber      String?
+  startedAt     DateTime? // set on `answered` status callback
+  endedAt       DateTime? // set on `completed`
+  durationSec   Int?
+  recordingUrl  String?
+  notes         String?       @db.Text
+
+  lead Lead @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([leadId])
+  @@index([userId])
+}
+
+// ---------------------------------------------------------------------
+//  AI communication drafts
+// ---------------------------------------------------------------------
+
+enum DraftChannel {
+  WHATSAPP
+  EMAIL
+}
+
+model AiDraft {
+  id         String       @id @default(cuid())
+  leadId     String
+  userId     String
+  channel    DraftChannel
+  userPrompt String?      @db.Text // agent's custom instructions
+  content    String       @db.Text // generated draft (editable copy lives client-side)
+  model      String // e.g. "claude-sonnet-4-6" | "gpt-4o"
+  sent       Boolean      @default(false)
+
+  lead Lead @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id])
+
+  createdAt DateTime @default(now())
+
+  @@index([leadId])
+}
+
+// ---------------------------------------------------------------------
+//  Meta Conversion API — transactional outbox
+// ---------------------------------------------------------------------
+
+enum CapiStatus {
+  PENDING
+  SENT
+  FAILED // exhausted retries; can be replayed manually
+}
+
+model CapiEvent {
+  id        String     @id @default(cuid())
+  leadId    String
+  pixelId   String
+  eventName String // "Contact", "QualifiedLead", "Purchase", …
+  eventId   String     @unique // dedup key sent to Meta (also dedups vs browser pixel)
+  payload   Json // full request body incl. hashed user_data
+  status    CapiStatus @default(PENDING)
+  attempts  Int        @default(0)
+  lastError String?    @db.Text
+  fbtraceId String? // Meta's trace id from the response, for support tickets
+  sentAt    DateTime?
+
+  lead Lead @relation(fields: [leadId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status, createdAt]) // worker polls PENDING oldest-first
+  @@index([leadId])
+}
+
+// ---------------------------------------------------------------------
+//  Audit log — who did what, before/after snapshots
+// ---------------------------------------------------------------------
+
+model AuditLog {
+  id        String  @id @default(cuid())
+  actorId   String? // null = system
+  action    String // "lead.status_changed" | "lead.created" | "call.initiated" | …
+  entity    String // "Lead" | "Call" | "ConnectedFacebookAccount" | …
+  entityId  String
+  before    Json?
+  after     Json?
+  ipAddress String?
+  userAgent String?
+
+  actor User? @relation(fields: [actorId], references: [id])
+
+  createdAt DateTime @default(now())
+
+  @@index([entity, entityId])
+  @@index([actorId, createdAt])
+}
