@@ -1,4 +1,5 @@
 import type { NextAuthOptions } from "next-auth";
+import type { Adapter, AdapterAccount } from "next-auth/adapters";
 import FacebookProvider from "next-auth/providers/facebook";
 import { PrismaAdapter } from "@next-auth/prisma-adapter";
 import { prisma } from "@/lib/prisma";
@@ -78,8 +79,42 @@ async function fetchGrantedScopes(accessToken: string): Promise<string[]> {
     .map((p) => p.permission);
 }
 
+const prismaAdapter = PrismaAdapter(prisma);
+
+/**
+ * Facebook echoes non-standard OAuth params back in its token response —
+ * `auth_type: "rerequest"` from our authorization params — and next-auth
+ * spreads the ENTIRE token payload into the account object it hands the
+ * adapter. Prisma's strict validation then rejects the unknown column and the
+ * whole sign-in dies with `error=Callback` (user row created, account row
+ * never linked). Pass through only the columns the Account model has.
+ */
+const ACCOUNT_COLUMNS = new Set([
+  "userId",
+  "type",
+  "provider",
+  "providerAccountId",
+  "refresh_token",
+  "access_token",
+  "expires_at",
+  "token_type",
+  "scope",
+  "id_token",
+  "session_state",
+]);
+
+const adapter: Adapter = {
+  ...prismaAdapter,
+  linkAccount: (account: AdapterAccount) =>
+    prismaAdapter.linkAccount!(
+      Object.fromEntries(
+        Object.entries(account).filter(([key]) => ACCOUNT_COLUMNS.has(key)),
+      ) as AdapterAccount,
+    ),
+};
+
 export const authOptions: NextAuthOptions = {
-  adapter: PrismaAdapter(prisma),
+  adapter,
   session: { strategy: "database" },
 
   providers: [
