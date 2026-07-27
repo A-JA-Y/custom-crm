@@ -2,7 +2,7 @@
   "crons": [
     {
       "path": "/api/cron/capi",
-      "schedule": "*/5 * * * *"
+      "schedule": "0 3 * * *"
     }
   ]
 }

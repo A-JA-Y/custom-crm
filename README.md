@@ -293,9 +293,10 @@ Sends server‑side conversion events when leads change stage.
 the *same database transaction* as the status update, so a conversion is never
 lost to a Meta outage. Delivery is attempted immediately after commit, and
 `GET /api/cron/capi` retries anything still pending (up to 5 attempts;
-`?replay=1` re-queues FAILED events). `vercel.json` schedules it every
-5 minutes on Vercel; elsewhere, point any scheduler at that URL with
-`Authorization: Bearer $CRON_SECRET`.
+`?replay=1` re-queues FAILED events). `vercel.json` schedules it daily on
+Vercel (Hobby-plan crons are limited to once per day — on Pro you can raise it
+to `*/5 * * * *`); for tighter retries, point any external scheduler at that
+URL with `Authorization: Bearer $CRON_SECRET`.
 
 ### 7.6 Twilio Voice (click‑to‑call)
 
@@ -436,8 +437,8 @@ The app deploys cleanly to **Vercel**:
    to the production domain.
 5. Set `TWILIO_VALIDATE_WEBHOOKS="true"` and switch the Meta app to **Live**.
 6. Set `CRON_SECRET` — `vercel.json` already schedules the CAPI outbox worker
-   (`/api/cron/capi`, every 5 min) and Vercel Cron authenticates with that
-   secret automatically. On other hosts, schedule
+   (`/api/cron/capi`, daily; every 5 min needs Vercel Pro) and Vercel Cron
+   authenticates with that secret automatically. On other hosts, schedule
    `curl -H "Authorization: Bearer $CRON_SECRET" https://yourdomain.com/api/cron/capi`
    yourself.
 
